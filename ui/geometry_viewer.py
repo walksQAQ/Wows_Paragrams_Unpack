@@ -7,8 +7,8 @@ bus.log_message + theme.bind。含装甲厚度图例与显示开关。
 渲染后端由 :func:`resolve_viewport_backend` 决定：**源码模式默认 D3D11**
 （``renderer`` + ``wows_renderer.dll``），发布版仍走 OpenGL。
 
-涂装切换器（查看舰船不同皮肤）仅在**源码/调试模式**启用（见 :data:`CAMO_SWITCHER_ENABLED`）；
-发布版不启用，改为选中舰船后自动加载默认（无涂装）模型。
+涂装切换（查看舰船不同皮肤）常开：贴图层涂装（限定 / 通用 / 消耗型）只换材质贴图，
+切换不重新解析几何；独立建模皮肤（origin="model"）才需要重新载入模型。
 """
 
 from __future__ import annotations
@@ -21,14 +21,15 @@ from PySide6.QtGui import QPainter, QColor, QPen, QPixmap, QIcon
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox, QCompleter,
     QPushButton, QCheckBox, QWidget, QProgressBar, QFileDialog, QMessageBox,
-    QSlider, QSplitter, QStackedWidget, QToolTip,
+    QSlider, QSplitter, QStackedWidget, QToolTip, QStyledItemDelegate,
+    QStyleOptionViewItem,
 )
 
 from app.signals import bus
 from utils.theme import theme
 from utils import ship_badge
 from utils.threading_utils import run_async
-from utils.path_utils import get_data_dir, is_debug_build
+from utils.path_utils import get_data_dir
 from utils.mem_info import memory_suffix
 from models.collision_materials import ARMOR_COLOR_SCALE, zone_display
 
@@ -41,10 +42,6 @@ from ui.widgets.parts_tree import PartEntry, PartsTreePanel
 SHIP_BADGE_SIZE = 18
 #: 3D 视口后端开关（环境变量）：``1``/``d3d`` 强制 D3D11，``0``/``gl`` 强制 OpenGL。
 VIEWPORT_BACKEND_ENV = "WSR_USE_D3D_VIEWER"
-
-#: 涂装切换器（查看舰船不同皮肤）开关：源码/调试模式默认启用，发布版关闭。
-#: 发布版屏蔽涂装入口（标题/下拉/加载按钮），改为自动加载默认（无涂装）模型。
-CAMO_SWITCHER_ENABLED: bool = is_debug_build()
 
 
 def _strip_vertices(shape_name: str) -> str:
@@ -165,6 +162,45 @@ class _ArmorLegend(QWidget):
         p.end()
 
 
+class _CamoGroupHeaderDelegate(QStyledItemDelegate):
+    """涂装下拉的分组标题行：画成「细分隔线 + 弱化标题」，不可选、无悬停高亮。
+
+    ⚠️ 只靠 `item.setFlags(~ItemIsEnabled)` 是不够的：Qt 仍会把鼠标悬停的底色画在
+    禁用行上（看起来像可选项）。这里接管绘制，顺带把它画成分隔条。
+    分组标题行的 ``Qt.UserRole`` 数据为 ``None``（涂装项都是 CamoSchemeInfo）。
+    """
+
+    def paint(self, painter, option, index):
+        if index.data(Qt.ItemDataRole.UserRole) is not None:
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        painter.save()
+        r = opt.rect
+        line = theme.qcolor("line_strong")
+        muted = theme.qcolor("text_muted")
+        painter.setPen(QPen(line, 1))
+        painter.drawLine(r.left() + 6, r.top(), r.right() - 6, r.top())
+        painter.drawLine(r.left() + 6, r.top() + 1, r.right() - 6, r.top() + 1)
+        f = opt.font
+        f.setBold(True)
+        if f.pointSizeF() > 0:
+            f.setPointSizeF(max(7.5, f.pointSizeF() - 1.0))
+        painter.setFont(f)
+        painter.setPen(QPen(muted, 1))
+        painter.drawText(r.adjusted(8, 0, -8, 0),
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         opt.text)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        if index.data(Qt.ItemDataRole.UserRole) is None:
+            size.setHeight(max(size.height(), option.fontMetrics.height() + 10))
+        return size
+
+
 class GeometryViewerDialog(HoloDialog):
     """舰船 3D 模型 / 装甲查看器。"""
 
@@ -214,6 +250,11 @@ class GeometryViewerDialog(HoloDialog):
         self._load_task = None        # 舰船模型加载任务句柄（可取消）
         #: 正在解析/已显示的那艘船（game_key）：重复点「查看」同一艘时不用重来
         self._active_ship_key = ""
+        # ── 涂装状态 ──
+        #: 涂装合成代数（连点下拉时丢弃过期结果）
+        self._camo_generation = 0
+        #: 涂装合成任务句柄（可取消）
+        self._camo_task = None
         # ── 导出状态 ──
         self._exporting = False       # 导出进行中
         self._export_task = None      # 导出任务句柄（可取消）
@@ -427,26 +468,25 @@ class GeometryViewerDialog(HoloDialog):
         cb_style = "QCheckBox { color:@text@; font-size:12px; spacing:6px; }"
 
         # ── 涂装切换（查看不同皮肤）──
-        # 涂装渲染逻辑尚未完成：camouflage/MSkin/Permoflage/Skin 等几类生效方式不同，
-        # 需分开处理（当前统一走 artMap/composite 是错的，配色1 全灰）。
-        # ⇒ 仅在源码/调试模式（CAMO_SWITCHER_ENABLED）暴露该入口；发布版隐藏，
-        #   改由 _open_ship_prepare 自动加载默认（无涂装）模型。
+        # 贴图层涂装（限定 / 通用 / 消耗型）只换材质贴图，切换不重新解析几何；
+        # 独立建模皮肤（origin="model"）才需要重新载入模型。
         camo_title = QLabel("涂装")
         theme.bind(camo_title, sec_style)
-        camo_title.setVisible(CAMO_SWITCHER_ENABLED)
         pl.addWidget(camo_title)
         camo_row = QHBoxLayout()
         self.camo_combo = QComboBox()
         self.camo_combo.setEditable(False)
         self.camo_combo.setMinimumWidth(200)
         self.camo_combo.setIconSize(QSize(40, 40))
+        self.camo_combo.setToolTip("选中涂装即时预览；「加载」用于换船 / 独立建模皮肤")
         theme.bind(self.camo_combo, "QComboBox { background:@input_bg@; color:@text@; border:1px solid @border@; border-radius:4px; padding:4px 6px; }")
+        # 分组标题自绘（禁用行会被 Qt 画上悬停底色 → 看起来像可选项）
+        self._camo_header_delegate = _CamoGroupHeaderDelegate(self.camo_combo.view())
+        self.camo_combo.view().setItemDelegate(self._camo_header_delegate)
         camo_row.addWidget(self.camo_combo, 1)
-        self.camo_combo.setVisible(CAMO_SWITCHER_ENABLED)
         self.btn_load = QPushButton("加载")
         theme.bind(self.btn_load, PRIMARY_BTN_QSS)
         camo_row.addWidget(self.btn_load)
-        self.btn_load.setVisible(CAMO_SWITCHER_ENABLED)
         pl.addLayout(camo_row)
 
         # ── 显示选项 ──
@@ -990,7 +1030,7 @@ class GeometryViewerDialog(HoloDialog):
         )
 
     def _try_load_pending(self):
-        """舰船列表就绪后，定位到挂起的舰船并准备（源码模式等用户选涂装；发布版自动加载）。"""
+        """舰船列表就绪后，定位到挂起的舰船并准备载入。"""
         if self._closed:
             return
         if not self._pending_ship_id or not self._ships:
@@ -1004,11 +1044,7 @@ class GeometryViewerDialog(HoloDialog):
         self._open_ship_prepare(ship)
 
     def _open_ship_prepare(self, ship):
-        """定位指定舰船到组合框。
-
-        源码/调试模式暴露涂装切换器，由用户选择涂装后点击「加载」；
-        发布版屏蔽涂装入口，直接自动加载默认（无涂装）模型。
-        """
+        """定位指定舰船到组合框并自动加载（涂装可在加载后即时切换）。"""
         if self._closed:
             return
         idx = self._ships.index(ship)
@@ -1018,12 +1054,8 @@ class GeometryViewerDialog(HoloDialog):
         self._reset_viewer_data()
         self._populate_camos(ship)
         self._update_aircraft_option(ship)
-        if CAMO_SWITCHER_ENABLED:
-            self.stats_label.setText(
-                f"已选择 {ship.display_name}（{ship.game_key}）：选择涂装后点击「加载」")
-        else:
-            self.stats_label.setText(f"已选择 {ship.display_name}（{ship.game_key}）")
-            self._on_load()
+        self.stats_label.setText(f"已选择 {ship.display_name}（{ship.game_key}）")
+        self._on_load()
 
     def _update_aircraft_option(self, ship) -> None:
         """有舰载机数据的舰船才显示「载入舰载机」开关（完全体：每种机队最高型号）。"""
@@ -1051,6 +1083,10 @@ class GeometryViewerDialog(HoloDialog):
         if self._load_task is not None:
             self._load_task.cancel()
             self._load_task = None
+        if self._camo_task is not None:
+            self._camo_task.cancel()
+            self._camo_task = None
+        self._camo_generation += 1
         self._load_generation += 1
         self._loading = False
         self._active_ship_key = ""
@@ -1070,9 +1106,7 @@ class GeometryViewerDialog(HoloDialog):
         self.camo_combo.blockSignals(False)
         self.parts_panel.set_entries([])
         self.progress.setVisible(False)
-        self.stats_label.setText(
-            "未加载模型（请选择涂装后点击「加载」）" if CAMO_SWITCHER_ENABLED
-            else "未加载模型")
+        self.stats_label.setText("未加载模型")
         self.sel_label.setText("未选中（点击装甲板块选中）")
 
     def _on_ship_changed(self):
@@ -1136,7 +1170,7 @@ class GeometryViewerDialog(HoloDialog):
         it = self.camo_combo.currentData()
         scheme = it if it is not None else None
         model_replace = skin = None
-        if scheme is not None and scheme.origin == "model":
+        if scheme is not None and scheme.needs_model_reload:
             model_replace = scheme.model_replace or None
             skin = scheme.skin or None
             if scheme.model_folder:
@@ -1148,6 +1182,11 @@ class GeometryViewerDialog(HoloDialog):
         self._armor_scene = None
         self.armor_panel.clear()
         self._set_loading_overlay(False)
+        # 取消旧的涂装合成（几何马上要换掉，旧覆盖表已无意义）
+        if self._camo_task is not None:
+            self._camo_task.cancel()
+            self._camo_task = None
+        self._camo_generation += 1
         # 取消旧加载任务（若仍在运行），并让旧回调因代数不匹配而失效
         if self._load_task is not None:
             self._load_task.cancel()
@@ -1178,13 +1217,8 @@ class GeometryViewerDialog(HoloDialog):
                 # 完全体舰载机（每种机队取最高型号）排在船体左舷外侧
                 aircraft=with_aircraft,
             )
-            # 材质涂装：模型加载完成后直接套上，再交给 set_scene 展示
-            if scheme is not None and scheme.origin == "mat" and scheme.entry:
-                try:
-                    self._get_service().apply_camo(
-                        geom, scheme.entry, self._get_service()._get_extractor())
-                except Exception as exc:  # noqa: BLE001
-                    bus.log_message.emit(f"⚠️ 涂装应用失败: {exc}")
+            # 涂装不再在解析时套用：贴图层涂装由 _on_ship_loaded 走覆盖表（只换贴图），
+            # 这样切换涂装不需要重新解析几何。
             # 后台构建装甲聚合场景（拾取/描边/层级数据源）
             from models.armor_scene import ArmorScene
             scene = ArmorScene.build(geom.armor_meshes, cancel_event=cancel_event)
@@ -1471,6 +1505,10 @@ class GeometryViewerDialog(HoloDialog):
                + (f"（弹药 {aircraft_ammo} 种）" if aircraft_ammo else "")
                if aircraft_n else "") + "）")
         self.ship_loaded.emit(geom.game_key)
+        # 换船/重载后：把下拉里当前选中的贴图层涂装套上（独立建模皮肤已在解析时替换模型）
+        it = self.camo_combo.currentData()
+        if it is not None and getattr(it, "is_texture_camo", False):
+            self._apply_camo(it)
         # 加载期间又收到新的 open_ship 请求 → 现在兑现
         self._try_load_pending()
 
@@ -1513,37 +1551,59 @@ class GeometryViewerDialog(HoloDialog):
             ship = self._selected_ship()
         if ship is None:
             return
+        from services.camo_service import (ORIGIN_EXPENDABLE, ORIGIN_MODEL,
+                                           ORIGIN_NONE, ORIGIN_SHIP, ORIGIN_UNIVERSAL)
+
         self._camo_infos: list = []
         self.camo_combo.clear()
-        # 归属权威来源：Ship JSON 的 permoflages（= Vehicle.permoflages()），含 nativePermoflage
+        # 归属权威来源：Vehicle.permoflages()（含 nativePermoflage）
         permo: set[str] = set()
+        service = self._camo_service()
         try:
-            import json as _json
-            from utils.path_utils import get_split_dir
-            sj = get_split_dir() / "Ship" / f"{ship.game_key}.json"
-            if sj.exists():
-                d = _json.loads(sj.read_text(encoding="utf-8"))
-                permo |= set(d.get("permoflages") or [])
-                npf = d.get("nativePermoflage")
-                if npf:
-                    permo.add(npf)
-        except Exception:  # noqa: BLE001
-            pass
+            permo = service.permoflages_for_ship(ship.game_key)
+        except Exception as exc:  # noqa: BLE001
+            bus.log_message.emit(f"⚠️ 涂装归属查询失败({ship.game_key}): {exc}")
         try:
-            infos = self._camo_service().list_camos(
+            infos = service.list_camos(
                 {ship.game_key, ship.model_folder}, ship_permoflages=permo)
         except Exception as exc:  # noqa: BLE001
             infos = []
             bus.log_message.emit(f"⚠️ 涂装列表加载失败: {exc}")
         self._camo_infos = infos
+        # 按来源分组：无涂装 → 限定 → 独立建模皮肤 → 通用 → 消耗型
+        groups = ((ORIGIN_NONE, ""), (ORIGIN_SHIP, "限定涂装"), (ORIGIN_MODEL, "独立建模皮肤"),
+                  (ORIGIN_UNIVERSAL, "通用涂装"), (ORIGIN_EXPENDABLE, "消耗型涂装"))
         self.camo_combo.blockSignals(True)
-        for it in infos:
-            self.camo_combo.addItem(self._camo_icon(it), it.display_name, it)
+        from collections import Counter
+
+        for origin, title in groups:
+            items = [it for it in infos if it.origin == origin]
+            if not items:
+                continue
+            if title:
+                self._add_camo_group_header(title)
+            # 同组同名（不同 camo 材质/皮肤索引）在下拉里补注来源，避免选中错的那个
+            dup = Counter(it.display_name for it in items)
+            for it in items:
+                label = it.display_name
+                if dup[it.display_name] > 1 and it.raw_name and it.raw_name != it.display_name:
+                    label = f"{it.display_name}（{it.raw_name}）"
+                self.camo_combo.addItem(self._camo_icon(it), label, it)
         # 默认选中「无涂装」
         if self.camo_combo.count():
             self.camo_combo.setCurrentIndex(0)
         self.camo_combo.blockSignals(False)
         self._update_camo_icon()
+
+    def _add_camo_group_header(self, title: str) -> None:
+        """下拉里的分组标题：文本由 `_CamoGroupHeaderDelegate` 画成分隔条，不可选。"""
+        self.camo_combo.addItem(title, None)
+        model = self.camo_combo.model()
+        idx = self.camo_combo.count() - 1
+        item = model.item(idx) if model is not None else None
+        if item is not None:
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled
+                          & ~Qt.ItemFlag.ItemIsSelectable)
 
     def _camo_icon(self, it) -> QIcon:
         path = getattr(it, "icon_path", "") if it is not None else ""
@@ -1560,45 +1620,99 @@ class GeometryViewerDialog(HoloDialog):
     def _on_camo_changed(self):
         self._update_camo_icon()
         it = self.camo_combo.currentData()
-        if it is not None:
+        if it is None:
+            return
+        if it.needs_model_reload:
             self.stats_label.setText(
-                f"已选择涂装：{it.display_name}\n点击「加载」应用")
+                f"已选择皮肤：{it.display_name}\n点击「加载」重新载入模型")
+            return
+        if self._loading:
+            self.stats_label.setText(f"已选择涂装：{it.display_name}\n（模型解析中，完成后自动应用）")
+            return
+        self._apply_camo(it)
 
     def _update_camo_icon(self):
         idx = self.camo_combo.currentIndex()
         it = self.camo_combo.currentData()
+        if idx < 0:
+            return
         self.camo_combo.setItemIcon(idx, self._camo_icon(it))
 
+    def _show_geom(self, geom) -> None:
+        """按当前显示选项把几何送给视口（保留部件树勾选状态）。"""
+        self.viewport.set_scene(geom, show_hull=self.cb_hull.isChecked(),
+                                show_armor=self.cb_armor.isChecked(),
+                                armor_scene=self._armor_scene,
+                                hidden_meshes=self.parts_panel.hidden_keys())
+        self.viewport.set_armor_display(opacity=self.opacity_slider.value() / 100.0,
+                                        show_edges=self.cb_edges.isChecked())
+
     def _apply_camo(self, scheme):
+        """切换涂装：贴图层只换贴图（后台合成 → 主线程换场景），独立建模皮肤重载模型。"""
         geom = self._current_geom
         if geom is None:
             return
-        if scheme.origin == "model":
+        if scheme.needs_model_reload:
             self._reload_model_variant(scheme)
             return
-        if scheme.origin == "none":
-            self.viewport.set_scene(geom, show_hull=self.cb_hull.isChecked(),
-                                    show_armor=self.cb_armor.isChecked(),
-                                    armor_scene=self._armor_scene,
-                                    hidden_meshes=self.parts_panel.hidden_keys())
-            self.viewport.set_armor_display(opacity=self.opacity_slider.value() / 100.0,
-                                            show_edges=self.cb_edges.isChecked())
+        if scheme.origin == "none" or scheme.entry is None:
+            self._camo_generation += 1          # 作废还在解码的旧涂装
+            self._show_geom(geom)
+            self.stats_label.setText("已恢复无涂装")
             bus.log_message.emit("🎨 恢复默认模型")
             return
-        n = 0
-        try:
-            n = self._get_service().apply_camo(geom, scheme.entry,
-                                               self._get_service()._get_extractor())
-        except Exception as exc:  # noqa: BLE001
-            bus.log_message.emit(f"⚠️ 涂装应用失败: {exc}")
-        bus.log_message.emit(f"🎨 应用涂装 {scheme.display_name}：替换 {n} 处材质")
-        if n:
-            self.viewport.set_scene(geom, show_hull=self.cb_hull.isChecked(),
-                                    show_armor=self.cb_armor.isChecked(),
-                                    armor_scene=self._armor_scene,
-                                    hidden_meshes=self.parts_panel.hidden_keys())
-            self.viewport.set_armor_display(opacity=self.opacity_slider.value() / 100.0,
-                                            show_edges=self.cb_edges.isChecked())
+
+        self._camo_generation += 1
+        gen = self._camo_generation
+        svc = self._get_service()
+        entry = scheme.entry
+        self.stats_label.setText(f"正在生成涂装贴图：{scheme.display_name} ...")
+
+        def _work(cancel_event):
+            overrides = svc.build_camo_overrides(geom, entry, svc._get_extractor())
+            return svc.apply_camo_overrides(geom, overrides), len(overrides)
+
+        if self._camo_task is not None:
+            self._camo_task.cancel()
+        self._camo_task = run_async(
+            _work,
+            on_finished=lambda r: self._on_camo_applied(r, scheme, gen),
+            on_error=lambda e: self._on_camo_error(e, gen),
+            cancel_event=threading.Event(),
+        )
+
+    def _on_camo_applied(self, result, scheme, gen) -> None:
+        if self._closed or gen != self._camo_generation:
+            return  # 已被新涂装/新舰船取代
+        self._camo_task = None
+        geom, n = result
+        if not n:
+            # 没有任何部件可覆盖（例如整船手绘涂装只列了飞机）→ 保持原样并复位下拉
+            self._reset_camo_selection()
+            self.stats_label.setText(f"涂装 {scheme.display_name} 无可套用部件（已保持原样）")
+            bus.log_message.emit(
+                f"⚠️ 涂装 {scheme.display_name} 未命中任何可覆盖部件（玻璃/网格/未列出的部件保持原样）")
+            return
+        self._show_geom(geom)
+        self.stats_label.setText(f"已应用涂装：{scheme.display_name}")
+        bus.log_message.emit(f"🎨 应用涂装 {scheme.display_name}：覆盖 {n} 处材质（仅换贴图）")
+
+    def _on_camo_error(self, err, gen) -> None:
+        if self._closed or gen != self._camo_generation:
+            return
+        self._camo_task = None
+        self._reset_camo_selection()
+        self.stats_label.setText(f"涂装应用失败（已恢复无涂装）: {err}")
+        bus.log_message.emit(f"⚠️ 涂装应用失败（已恢复无涂装）: {err}")
+
+    def _reset_camo_selection(self) -> None:
+        """把下拉复位到「无涂装」（失败/无命中时避免高亮一个没显示的涂装）。"""
+        if self.camo_combo.count() <= 0:
+            return
+        self.camo_combo.blockSignals(True)
+        self.camo_combo.setCurrentIndex(0)
+        self.camo_combo.blockSignals(False)
+        self._update_camo_icon()
 
     def _reload_model_variant(self, scheme):
         """origin="model"：把船体/挂载模型替换成皮肤变体并异步重载。"""
@@ -1772,6 +1886,10 @@ class GeometryViewerDialog(HoloDialog):
         if self._load_task is not None:
             self._load_task.kill(timeout=1.0)
         self._load_task = None
+        if self._camo_task is not None:
+            self._camo_task.cancel()
+            self._camo_task = None
+        self._camo_generation += 1
         self._ships_task = None
         # 导出任务：只读几何/内存型，取消并强制收尾（写入外部路径，不阻塞关闭）
         if self._export_task is not None:

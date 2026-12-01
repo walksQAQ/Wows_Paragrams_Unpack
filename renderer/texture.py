@@ -28,6 +28,9 @@ from .types import (
 # ---------------------------------------------------------------- DXGI 格式
 DXGI_FORMAT_R8G8B8A8_UNORM = 28
 DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29
+#: ⚠️ 87/88/91 全部落在已发布 DLL 的 `fmt >= BC1_UNORM(71) && fmt <= BC7_UNORM_SRGB(99)`
+#: 区间里（被当成 4×4 块 ⇒ 只拷 1/16 数据 ⇒ 贴图发黑），**不要**再用它们上传未压缩贴图。
+#: 这里保留常量只为说明坑，未压缩统一走 28/29 + RGBA 字节序。
 DXGI_FORMAT_B8G8R8A8_UNORM = 87
 DXGI_FORMAT_B8G8R8X8_UNORM = 88
 DXGI_FORMAT_B8G8R8A8_UNORM_SRGB = 91
@@ -66,6 +69,14 @@ def build_texture_spec(
 
     ``srgb`` 只对颜色贴图置真；法线 / MG / materialIdMap 等数据贴图必须为假，
     否则硬件 sRGB 解码会破坏数值（架构文档 §5.4 硬性约束）。
+
+    ⚠️ **未压缩贴图统一转成 R8G8B8A8（DXGI 28/29）再交给 DLL**：
+    已发布的 ``wows_renderer.dll`` 里 ``format_pitch()`` 用
+    ``fmt >= DXGI_FORMAT_BC1_UNORM && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB`` 判断块格式，
+    而 ``B8G8R8A8_UNORM(_SRGB)`` = 87/91 正好落在该区间 ⇒ 被当成 4×4 块、只拷 1/16
+    的数据，贴图其余部分保持未初始化（黑）。涂装合成图正是未压缩 BGRA，
+    实测表现就是「整艘船发黑、只有一小块亮斑」。R8G8B8A8(28/29) 不在该区间，
+    走「1×1 块」分支，数据完整上传。
     """
     try:
         dds = parse_dds(dds_bytes)
@@ -78,14 +89,14 @@ def build_texture_spec(
             return None
         fmt = pair[1] if srgb else pair[0]
         levels = dds.layers if dds.array_size > 1 else dds.mips
+        width, height = dds.width, dds.height
     else:
-        if dds.rgba_bpp == 4:
-            fmt = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB if srgb else DXGI_FORMAT_B8G8R8A8_UNORM
-        elif dds.rgba_bpp == 3:
-            fmt = DXGI_FORMAT_B8G8R8X8_UNORM
-        else:
+        converted = _uncompressed_to_rgba8(dds)
+        if converted is None:
             return None
-        levels = list(dds.mips[:1])
+        fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB if srgb else DXGI_FORMAT_R8G8B8A8_UNORM
+        levels = [converted]
+        width, height = dds.width, dds.height
 
     if not levels:
         return None
@@ -113,8 +124,8 @@ def build_texture_spec(
         key=key,
         kind=TEXKIND_2D_ARRAY if dds.array_size > 1 else TEXKIND_2D,
         format=fmt,
-        width=dds.width,
-        height=dds.height,
+        width=width,
+        height=height,
         array_size=max(1, dds.array_size),
         mip_count=len(levels),
         flags=flags,
@@ -122,6 +133,27 @@ def build_texture_spec(
         mip_offsets=offsets,
         mip_sizes=sizes,
     )
+
+
+def _uncompressed_to_rgba8(dds) -> bytes | None:
+    """未压缩 DDS（DDS 里存的是 BGRA/BGRX 字节序）→ 第一级 mip 的 RGBA8 字节。
+
+    见 :func:`build_texture_spec` 的说明：必须避开 DXGI 87/88/91。
+    """
+    if dds.rgba_bpp not in (3, 4) or not dds.mips:
+        return None
+    w, h, bpp = dds.width, dds.height, dds.rgba_bpp
+    if len(dds.mips[0]) < w * h * bpp:
+        return None
+    import numpy as np
+
+    px = np.frombuffer(dds.mips[0], dtype=np.uint8).reshape(h, w, bpp)
+    out = np.empty((h, w, 4), dtype=np.uint8)
+    out[..., 0] = px[..., 2]
+    out[..., 1] = px[..., 1]
+    out[..., 2] = px[..., 0]
+    out[..., 3] = px[..., 3] if bpp == 4 else 255
+    return np.ascontiguousarray(out).tobytes()
 
 
 #: 各类贴图的采样/编码约定（与旧渲染器 ``_upload_texture`` 的调用点一一对应）
@@ -136,7 +168,8 @@ TEX_HINTS: dict[str, tuple[bool, bool, bool, bool]] = {
     "g_normalMap": (False, False, False, False),
     "metallicGlossMap": (False, False, False, False),
     "ambientOcclusionMap": (False, False, False, False),
-    "artMap": (True, False, False, False),
+    #: artMap 用 repeat：涂装合成层已把 UV 变换烤平，边界线性采样仍需 wrap（否则接缝）
+    "artMap": (True, True, False, False),
     "diffuseMap": (True, False, False, False),
     "g_diffuseMap": (True, False, False, False),
     "g_albedoMap": (True, False, False, False),

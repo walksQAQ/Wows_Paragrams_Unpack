@@ -104,6 +104,49 @@ PySide6 桌面工具：从《战舰世界 / Korabli》客户端提取并分析�
   `GeometryViewerDialog.open_aircraft(ship_id, plane_id)`，只载入飞机（含弹药）、
   按机身长度排成一行（部件树按机型分组），退出时通过 `open_ship` / 切船自动复位。
 
+### 2.8 涂装（3D 查看器的涂装切换）
+
+设计/差距分析见 [docs/camo-rendering-design.md](docs/camo-rendering-design.md)。分层固定为
+「数据（`CamoService`）→ 解码（`services/camo_textures.py`）→ 合成（`services/camo_composite.py`）
+→ 覆盖表（`GeometryService`）→ 渲染（只换贴图）」。
+
+- **来源**（`CamoSchemeInfo.origin`）：`none` / `ship_specific`（permoflages → Exterior →
+  camouflages.xml）/ `universal`（`species==MSkin` 且 `data.isTileflage`）/ `expendable`
+  （`species==Camouflage` 且 `hidden==false`）/ `model`（带 hullConfig/nodesConfig/
+  peculiarityModels 的皮肤，**要重载模型**）。贴图层涂装一律 `is_texture_camo == True`。
+- **同名 camo 变体**只用 `CamoService.resolve_entry`：targetShip 精确 → shipGroups 命中 →
+  **真正通用条目**（既无 targetShip 也无 shipGroups）。绝不回落到别的船的定向变体。
+- **部件分类按 mfm stem**（`HullMesh/MountMesh.mfm_path` → `mfm_stem`），不按材质名；
+  贴图选取只用 `resolve_part_texture`：玻璃/网格永不覆盖，非 tile 涂装不给未列出部件补图，
+  tile 涂装才回落 `tile`→`hull`。
+- **切换涂装不许重新解析几何**：`build_camo_overrides` 产出 `{mfm stem: CamoTextureOverride}`，
+  `apply_camo_overrides` 返回**几何副本**（原始几何保留 ⇒ 切回「无涂装」= 显示原几何）。
+  PBS 换 `diffuseMap`/`texture_dds`；INDEXED 换 `artMap` 并把该 mesh 的
+  `artStrengthMatIdArr[:,0]` 置 1（只改副本，别污染 `_material_full_cache`）。
+- **α 语义**：只有烘焙出来的 zone mask 带覆盖度 α（`tiled=false` 黑区 α=0 透出底色，
+  `tiled=true` 黑区 α=255 是图案色）；真实手绘 albedo 一律强制 α=255。
+  `compose()` 输出 α=255，INDEXED artMap 另用 `max(涂装α, 原artα)`。
+- **INDEXED 不许走「重着色」分支**：它的「底色」是 artMap（整张舰体涂装层，不是
+  「平坦船体 + 高频舷号」）。把 art 层当细节透出，再配上 `artStrength=1`，
+  结果是整船变成 art 的暗色剪影（实测：黑船 + 一块亮斑）。INDEXED 只允许
+  直通（α=0 处保留 art）或不透明替换（涂装整片覆盖 artMap）。
+- **重着色 tile = 有界调制 + 极亮细节透出**：`k = clip(底色亮度/邻域模糊, 0.75, 1.25)` 调制涂装色，
+  只有 `ratio ≥ 1.8` 的极亮细节（白舷号/徽标）按 `smoothstep(1.8, 2.8)` 最多透出 70% 原色。
+  **不要**用「按差值把原色混回来」的写法：结构密集的贴图（航母飞行甲板/舷侧）会让原图占据
+  绝大部分面积，涂装等于没套上。
+- **分辨率上限**（性能/内存）：合成通用上限 `MAX_COMPOSITE_SIZE=1024`，重着色分支的
+  非船体部件 `RECOLOR_MAX_SIZE=512`；船体/甲板室保留 1024。实测大和（72 个 mfm）：
+  手绘涂装 0.7s、tile 涂装首次 5.7s / 换第二个 3.5s / 切回已看过 0s、`apply` 4ms。
+- **zone mask 判定要求主色通道明显占优**（≥ 另两个通道 2 倍）：按「谁最大谁就是 zone」
+  会把灰蓝手绘贴图（`mat_Steel_01_a.dds` 140/145/151）整张判成蓝区、烘成纯色。
+- **缓存**：贴图解码按 (路径, 配色, tiled) 进程级缓存；覆盖表按涂装存在 `geom.camo_cache`
+  （≤3 套）；底色图层按**贴图字节对象**存在 `GeometryService._camo_stock_cache`（≤96MB，
+  随 `load_ship` 清理）。别按 `mesh.texture_path` 缓存——INDEXED 的 `texture_path` 是共享
+  albedoArray，而底色是每个部件不同的 artMap，会串用别的船的艺术层。
+- **下拉分组标题**：只给条目设 `~ItemIsEnabled` 不够——Qt 仍会在禁用行上画悬停底色，
+  看起来像可选项。分组标题行由 `_CamoGroupHeaderDelegate` 自绘（细分隔线 + 弱化文字，
+  忽略 hover），`UserRole` 为 `None` 即视为标题行；选中标题行不会改变当前涂装。
+
 
 ---
 
@@ -131,6 +174,7 @@ PySide6 桌面工具：从《战舰世界 / Korabli》客户端提取并分析�
 | 中文乱码 | PowerShell 内联 here-string 经管道传给 Python 会变 `?`；复杂脚本写成 UTF-8 `.py` 文件再执行 |
 | 启动闪小窗 | 自绘控件在 `__init__` 里对**还没有父控件**的自己调 `setVisible(True)`，会让它先变成一个独立的顶层窗口（12×12 闪一下）。构造期只在需要隐藏时 `setVisible(False)`，显示交给布局；给控件设显隐要放在 `layout.addWidget()` 之后 |
 | D3D 视口鼠标悬停没反应 | `D3DViewportAdapter`（原生子窗口 + `WA_PaintOnScreen`）不会自动收到「无按键移动」：Qt 默认只在按住鼠标时发 `mouseMoveEvent`，所以装甲厚度提示 / 悬停高亮全军覆没而**点击选中仍然正常**。`D3DViewportAdapter.__init__` 里必须 `setMouseTracking(True)` |
+| D3D 后端未压缩贴图只拷 1/16 | `native/src/renderer.cpp::format_pitch()` 原来用 `fmt >= DXGI_FORMAT_BC1_UNORM(71) && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB(99)` 判断块格式，而 `B8G8R8A8_UNORM(87)` / `B8G8R8X8_UNORM(88)` / `B8G8R8A8_UNORM_SRGB(91)` 都落在这个区间 ⇒ 被当成 4×4 块：`rows=h/4`、`src_row=w`，只拷 1/16 的字节，其余纹素保持未初始化（黑）。涂装合成图是未压缩 BGRA，实测表现就是「整船发黑 + 只有一小块亮斑」（中途岛实测）。`renderer/texture.py` 现在把未压缩 DDS 转成 `R8G8B8A8(28/29)` 上传（GL 路径仍按 BGRA 读，不要一起改），原生侧也已改成按具体 BC 格式 switch |
 | 加载遮罩不能叠在 D3D 面上 | D3D 视口（`RenderView`）是 `WA_PaintOnScreen` 原生子窗口，Qt 自绘控件叠在它上面无法可靠合成：进度文字会留鬼影，上传早在 0.1s 内结束、屏幕上却一直停在旧百分比（`正在上传到 GPU 172/215（80%）`，实测被当成卡死）。D3D 后端不叠遮罩：加载文字写右侧面板状态区，上传进度走面板进度条（`RenderView.scene_upload` → `GeometryViewerDialog._on_scene_upload`）；遮罩只给 OpenGL 后端用 |
 | 重载期间别先清场景 | 3D 查看器加载/重载**不要**先 `viewport.clear_scene()`：解析一艘船几十秒，渲染区整段全黑，看起来像卡死。保留上一帧模型，新场景上传时一次换掉；只有加载失败/关闭时才清 |
 | `stretchLastSection` 会吃掉横向滚动条 | `assets.bin` 浏览器文件树（`uncode_assets/gui.py`）的最后一列若用 `stretchLastSection`，列宽之和恒等于视口 ⇒ 横向滚动条永远不出现，长文件名 / 深层目录只能拖中间分隔线才看得全。名称列改由 `_content_column_widths` 按内容（含层级缩进、遍历含折叠节点）算宽、类型列手工补满余量（`_fit_tree_columns`），用户拖分隔线后由 `_on_section_resized` 记住并继续维护类型列 |

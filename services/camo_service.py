@@ -5,6 +5,15 @@
 - CamouflageEntry：一条 camo 定义（名称、按部件分类贴图、colorScheme、每部件 UV 变换、船组/目标舰）。
 - CamoSchemeInfo：某艘船的一个可切换涂装（id/显示名/uv 变换/来源），含「无/无涂装」=id 0。
 - list_camos(ship)：按 ship 索引（model_folder / game_key）匹配 shipGroups/targetShip，返回该船可切换列表。
+
+列表来源（与上游 `ship.rs` 的三种 discover 一致）：
+
+========================  =====================================================
+``ship_specific``          该船 permoflages → Exterior → camouflages.xml（限定/专属）
+``universal``              Exterior.species == MSkin 且 data.isTileflage == true（通用 tile）
+``expendable``             Exterior.species == Camouflage 且 data.hidden == false（消耗型）
+``model``                  带 hullConfig/nodesConfig/peculiarityModels 的皮肤（整体换模型）
+========================  =====================================================
 """
 
 from __future__ import annotations
@@ -12,6 +21,15 @@ from __future__ import annotations
 import json
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
+
+# ── 涂装来源（CamoSchemeInfo.origin） ─────────────────────
+ORIGIN_NONE = "none"
+ORIGIN_SHIP = "ship_specific"
+ORIGIN_UNIVERSAL = "universal"
+ORIGIN_EXPENDABLE = "expendable"
+ORIGIN_MODEL = "model"
+#: 「贴图层」来源：只需换材质贴图，不必重新解析几何
+ORIGIN_TEXTURE_SOURCES = frozenset({ORIGIN_SHIP, ORIGIN_UNIVERSAL, ORIGIN_EXPENDABLE})
 
 
 def _dir_name(model_path: str) -> str:
@@ -60,7 +78,7 @@ class CamoSchemeInfo:
     id: int
     display_name: str
     raw_name: str
-    origin: str                      # "mat"(贴图层) / "model"(独立建模变体) / "none"(无涂装)
+    origin: str                      # ship_specific / universal / expendable / model / none
     use_color_scheme: bool = False
     uv_transforms: dict[str, UvTransform] = field(default_factory=dict)
     icon_path: str = ""              # data 相对路径（camo_thumbs/...）
@@ -77,12 +95,22 @@ class CamoSchemeInfo:
     #: 客户端是否随包该几何目录；None = 未判断（普通列表不填）
     geometry_present: bool | None = None
 
+    @property
+    def is_texture_camo(self) -> bool:
+        """贴图层涂装：切换只需换贴图覆盖，不必重新解析几何。"""
+        return self.origin in ORIGIN_TEXTURE_SOURCES and self.entry is not None
+
+    @property
+    def needs_model_reload(self) -> bool:
+        """需要重载模型的涂装（独立建模皮肤）。"""
+        return self.origin == ORIGIN_MODEL
+
 
 # ── 部件分类（对齐 wows-toolkit classify_part_category） ─────
 
 
 def classify_part_category(mfm_stem: str) -> str:
-    """把 mfm 名分类为 camo 部件（tile=船体 / deckhouse / bulge / gun / torpedo / director / plane / misc / glass / wire / net）。"""
+    """把 mfm 名分类为 camo 部件（tile=船体 / deckhouse / bulge / float / gun / torpedo / director / plane / misc / glass / wire / net）。"""
     lower = mfm_stem.lower()
     if lower.endswith("_hull"):
         return "tile"
@@ -96,6 +124,9 @@ def classify_part_category(mfm_stem: str) -> str:
         return "wire"
     if "_alpha" in lower or "razlom" in lower:
         return "net"
+    # 水上飞机浮筒（XAF002_float / WM111_Float）
+    if "_float" in lower:
+        return "float"
     code = mfm_stem.encode("latin-1", "ignore")
     if len(mfm_stem) >= 3 and mfm_stem[0].isascii() and mfm_stem[0].isupper():
         fam = mfm_stem[1].upper()
@@ -110,6 +141,27 @@ def classify_part_category(mfm_stem: str) -> str:
     if "_hull" in lower:
         return "tile"
     return "tile"
+
+
+def resolve_part_texture(textures: dict[str, str], category: str, tiled: bool) -> str | None:
+    """部件分类 → 该 camo 的贴图路径（对齐 wows-toolkit `resolve_part_texture`）。
+
+    - 玻璃 / 网格：永远不覆盖（保持原样，涂装不画玻璃）；
+    - 该分类有显式贴图：用它（船体同时认 ``hull`` 与 ``tile`` 两个键）；
+    - 无显式 + 非 tile 涂装（整船手绘）：None → 保持原样（手绘只覆盖它列出的部件）；
+    - 无显式 + tile 涂装（重复图案）：回落 ``tile``，再回落 ``hull``。
+    """
+    if category in ("glass", "net"):
+        return None
+    if category == "tile":
+        explicit = textures.get("hull") or textures.get("tile")
+    else:
+        explicit = textures.get(category)
+    if explicit:
+        return explicit
+    if not tiled:
+        return None
+    return textures.get("tile") or textures.get("hull")
 
 
 # ── 解析 ──────────────────────────────────────────────────
@@ -189,7 +241,13 @@ def parse_camouflages(data: bytes) -> dict:
             color_scheme = camo_schemes[0] if camo_schemes else None
             # tiled 由 <tiled> 元素决定；缺省为 false（整船涂装按 black_passthrough 处理）
             tiled = (_child_text(cn, "tiled") or "").strip().lower() in ("true", "1", "yes")
-            use_color_scheme = bool(camo_schemes)
+            # useColorScheme 决定「按 zone mask 重着色」还是「不透明替换」。
+            # XML 缺该元素时（老客户端）才回退到「存在 colorSchemes」推断。
+            ucs_txt = _child_text(cn, "useColorScheme")
+            if ucs_txt is None:
+                use_color_scheme = bool(camo_schemes)
+            else:
+                use_color_scheme = ucs_txt.strip().lower() in ("true", "1", "yes")
 
             textures: dict[str, str] = {}
             tx = cn.find("Textures")
@@ -314,7 +372,7 @@ class CamoService:
             self._db = {"entries": {}, "color_schemes": {}, "ship_groups": {}}
 
     def _ship_group_match(self, entry: CamouflageEntry, ship_indexes: set[str]) -> bool:
-        """条目是否命中某舰船：targetShip 精确命中，或 shipGroups 含该舰船所在组。"""
+        """条目是否**命中**某舰船：targetShip 精确命中，或 shipGroups 含该舰船所在组。"""
         if any(t in ship_indexes for t in entry.target_ships):
             return True
         for g in entry.ship_groups:
@@ -323,20 +381,45 @@ class CamoService:
                 return True
         return False
 
+    def resolve_entry(self, name: str, ship_indexes: set[str]) -> CamouflageEntry | None:
+        """同名 camo 的变体选择（对齐上游 `CamouflageDb::get`）。
+
+        优先级：targetShip 精确命中 → shipGroups 命中 → **真正通用条目**
+        （既无 shipGroups 也无 targetShip）。绝不回落到「别的船的定向变体」——
+        那会用错船的贴图把船刷花。
+        """
+        self._ensure_loaded()
+        variants = self._db["entries"].get(name) or []
+        for entry in variants:
+            if any(t in ship_indexes for t in entry.target_ships):
+                return entry
+        for entry in variants:
+            if self._ship_group_match(entry, ship_indexes):
+                return entry
+        for entry in variants:
+            if not entry.ship_groups and not entry.target_ships:
+                return entry
+        return None
+
     def _build_exterior_schemes(self, ext: dict,
                                 permo: set[str] | None = None,
-                                allow_unresolved: bool = False) -> list[CamoSchemeInfo]:
-        """把一个 Exterior（皮肤/永久/通用涂装）展开为可选涂装项（id 由调用方补齐）。
+                                allow_unresolved: bool = False,
+                                origin: str = ORIGIN_SHIP,
+                                ship_indexes: set[str] | None = None) -> list[CamoSchemeInfo]:
+        """把一个 Exterior（皮肤/永久/通用/消耗涂装）展开为可选涂装项（id 由调用方补齐）。
 
         带 hullConfig/nodesConfig/peculiarityModels → origin="model"（整体替换模型）；
-        否则按 camouflage/unpeculiarCamouflage 关联 camouflages.xml 条目 → origin="mat"
-        （一个 camo 含多个 colorSchemes 时每个配色展开为一项）。
+        否则按 camouflage/unpeculiarCamouflage 关联 camouflages.xml 条目 → 贴图层涂装
+        （``origin``，默认 ship_specific；通用/消耗由调用方指定）。一个 camo 只产出一项，
+        多配色时取 ``<colorSchemes>`` 首个方案。
 
         permo：该船的 permoflages 集合（仅用于 origin="model" 的 model_folder 兜底）；
         独立涂装工具（无归属舰船）传 None。
-        allow_unresolved：origin="mat" 但找不到对应 camouflages.xml 条目时，
-        仍然列入（entry=None）；独立涂装工具需要「一个不漏」，普通切换列表保持
-        丢弃以免出现无贴图可套的空项。
+        ship_indexes：用于同名 camo 的变体选择（见 :meth:`resolve_entry`）；None 时
+        退化为「首个变体」，仅供独立涂装工具（无归属舰船）使用。
+        allow_unresolved：贴图层但找不到对应 camouflages.xml 条目时，仍然列入
+        （entry=None）；独立涂装工具需要「一个不漏」，普通切换列表保持丢弃
+        以免出现无贴图可套的空项。
         """
         data = ext.get("data") or {}
         hull_config = data.get("hullConfig") or {}
@@ -382,91 +465,168 @@ class CamoService:
         base_name = ext.get("display_name") or ext_name or key
         entry = None
         if camo_name:
-            vs = (self._db or {}).get("entries", {}).get(camo_name) or []
-            entry = vs[0] if vs else None
+            if ship_indexes is None:
+                vs = (self._db or {}).get("entries", {}).get(camo_name) or []
+                entry = vs[0] if vs else None
+            else:
+                entry = self.resolve_entry(camo_name, ship_indexes)
         if entry is None:
             if allow_unresolved:
                 out.append(CamoSchemeInfo(
-                    id=-1, display_name=base_name, raw_name=key, origin="mat",
+                    id=-1, display_name=base_name, raw_name=key, origin=origin,
                     icon_path=icon, entry=None, **meta))
             return out
-        schemes = entry.color_schemes or ([entry.color_scheme] if entry.color_scheme else [])
-        if not schemes:
-            out.append(CamoSchemeInfo(
-                id=-1, display_name=base_name, raw_name=key, origin="mat",
-                icon_path=icon, entry=replace(entry, colors=None), **meta))
-        else:
-            for si, sch in enumerate(schemes):
-                cs = (self._db or {}).get("color_schemes", {}).get(sch)
-                e2 = replace(entry, colors=cs.colors if cs is not None else None)
-                dname = f"{base_name}（配色{si + 1}）" if len(schemes) > 1 else base_name
-                out.append(CamoSchemeInfo(
-                    id=-1, display_name=dname, raw_name=key, origin="mat",
-                    icon_path=icon, entry=e2, **meta))
+        # 一个 camo 只产出一项：配色取 <colorSchemes> 首个方案（不再拆「配色N」）
+        e2 = self._entry_with_colors(entry)
+        out.append(CamoSchemeInfo(
+            id=-1, display_name=base_name, raw_name=key, origin=origin,
+            use_color_scheme=entry.use_color_scheme,
+            uv_transforms=entry.uv_transforms,
+            icon_path=icon or self._icon_map.get(entry.name.lower(), ""),
+            entry=e2, **meta))
         return out
+
+    def _entry_with_colors(self, entry: CamouflageEntry) -> CamouflageEntry:
+        """把条目的 colorScheme 解析成 4×[r,g,b,a]（zone mask 上色需要）。"""
+        if entry.colors is not None or not entry.color_scheme:
+            return entry
+        cs = (self._db or {}).get("color_schemes", {}).get(entry.color_scheme)
+        return replace(entry, colors=cs.colors if cs is not None else None)
 
     def list_camos(self, ship_indexes: set[str],
                    ship_permoflages: set | list | None = None) -> list[CamoSchemeInfo]:
-        """返回该船可切换涂装列表；第一项是「无涂装」。"""
+        """返回该船可切换涂装列表；第一项是「无涂装」。
+
+        顺序：无涂装 → 限定/专属（含独立建模皮肤）→ 通用 → 消耗型。
+        每一项都带 ``origin``，UI 据此分组（见 :data:`ORIGIN_*`）。
+        """
         self._ensure_loaded()
         infos: list[CamoSchemeInfo] = [
-            CamoSchemeInfo(id=0, display_name="无涂装", raw_name="stock", origin="none")
+            CamoSchemeInfo(id=0, display_name="无涂装", raw_name="stock", origin=ORIGIN_NONE)
         ]
         # 归属权威来源：ship_permoflages（= Vehicle.permoflages()），含 nativePermoflage
-        permo = set()
+        permo: set[str] = set()
         for p in (ship_permoflages or ()):
             if isinstance(p, str):
                 permo.add(p)
-        # 由外装（Exterior）引用的 camo 条目名：这些 camo 以 permoflages 权威 + 多配色展开，
-        # 跳过下方 entries 循环里的同名裸条目（避免「无配色」的重复项被选中导致变暗）。
-        permo_camo_names = set()
-        for ext in getattr(self, "_exteriors", []) or []:
-            sp = (ext.get("species") or "").lower()
-            if sp not in self._CAMO_SPECIES:
-                continue
-            if (ext.get("name") or "") in permo or (ext.get("index") or "") in permo:
-                d = ext.get("data") or {}
-                cn = d.get("camouflage") or d.get("unpeculiarCamouflage") or ""
-                if cn:
-                    permo_camo_names.add(cn)
+        seen_ext: set[str] = set()
+        seen_camo: set[str] = set()
 
-        seen = set()
-        for name, variants in self._db["entries"].items():
-            if name in seen or name in permo_camo_names:
-                continue
-            # 找命中该船的 variant
-            for entry in variants:
-                if self._ship_group_match(entry, ship_indexes):
-                    infos.append(CamoSchemeInfo(
-                        id=len(infos),
-                        display_name=entry.display_name or name,
-                        raw_name=name,
-                        origin="mat",
-                        use_color_scheme=entry.use_color_scheme,
-                        uv_transforms=entry.uv_transforms,
-                        icon_path=self._icon_map.get(name.lower(), ""),
-                        entry=entry,
-                    ))
-                    seen.add(name)
-                    break
-
-        # 5) Exterior 皮肤/永久/通用涂装：归属以 ship_permoflages（= Vehicle.permoflages()）权威
-        for ext in getattr(self, "_exteriors", []) or []:
-            sp = (ext.get("species") or "").lower()
-            if sp not in self._CAMO_SPECIES:
-                continue
-            ext_name = ext.get("name") or ""
-            ext_index = ext.get("index") or ""
-            if not (ext_name in permo or ext_index in permo):
-                continue
-            key = ext_index or ext_name
-            if key in seen:
-                continue
-            seen.add(key)
-            for s in self._build_exterior_schemes(ext, permo=permo):
+        def _add_schemes(items: list[CamoSchemeInfo]) -> None:
+            for s in items:
                 s.id = len(infos)
                 infos.append(s)
+                if s.entry is not None:
+                    seen_camo.add(s.entry.name)
+
+        # 1) 限定/专属：permoflages → Exterior → camouflages.xml（同名的裸条目不再重复）
+        for ext in getattr(self, "_exteriors", []) or []:
+            sp = (ext.get("species") or "").lower()
+            if sp not in self._CAMO_SPECIES:
+                continue
+            key = (ext.get("index") or "") or (ext.get("name") or "")
+            if key in seen_ext:
+                continue
+            if not ((ext.get("name") or "") in permo or (ext.get("index") or "") in permo):
+                continue
+            seen_ext.add(key)
+            _add_schemes(self._build_exterior_schemes(
+                ext, permo=permo, origin=ORIGIN_SHIP, ship_indexes=ship_indexes))
+
+        # 2) 命中本船的裸条目（未被上面 Exterior 引用）：如按 targetShip 归属的涂装材质
+        for name, variants in self._db["entries"].items():
+            if name in seen_camo:
+                continue
+            entry = self.resolve_entry(name, ship_indexes)
+            if entry is None or not self._ship_group_match(entry, ship_indexes):
+                continue
+            seen_camo.add(name)
+            entry = self._entry_with_colors(entry)
+            infos.append(CamoSchemeInfo(
+                id=len(infos),
+                display_name=entry.display_name or name,
+                raw_name=name,
+                origin=ORIGIN_SHIP,
+                use_color_scheme=entry.use_color_scheme,
+                uv_transforms=entry.uv_transforms,
+                icon_path=self._icon_map.get(name.lower(), ""),
+                entry=entry,
+            ))
+
+        # 3) 通用 tile 涂装：species == MSkin 且 isTileflage
+        # 4) 消耗型涂装：species == Camouflage 且 hidden == false
+        for origin, pred in ((ORIGIN_UNIVERSAL, self._is_universal_exterior),
+                             (ORIGIN_EXPENDABLE, self._is_expendable_exterior)):
+            for ext in getattr(self, "_exteriors", []) or []:
+                if not pred(ext):
+                    continue
+                key = (ext.get("index") or "") or (ext.get("name") or "")
+                if key in seen_ext:
+                    continue
+                seen_ext.add(key)
+                _add_schemes(self._build_exterior_schemes(
+                    ext, origin=origin, ship_indexes=ship_indexes))
         return infos
+
+    @staticmethod
+    def _is_universal_exterior(ext: dict) -> bool:
+        """通用（全局 tile）涂装：species == MSkin 且 Exterior.isTileflage == true。"""
+        if (ext.get("species") or "").lower() != "mskin":
+            return False
+        return bool((ext.get("data") or {}).get("isTileflage"))
+
+    @staticmethod
+    def _is_expendable_exterior(ext: dict) -> bool:
+        """消耗型涂装：species == Camouflage 且 hidden == false。"""
+        if (ext.get("species") or "").lower() != "camouflage":
+            return False
+        data = ext.get("data") or {}
+        return not bool(data.get("hidden"))
+
+    def permoflages_for_ship(self, ship_id: str) -> set[str]:
+        """某艘船的 permoflages ∪ nativePermoflage（= 该船可用的限定涂装集合）。
+
+        先查 game_data.db 的 entity_snapshots，再回退 data/split/Ship/<ship_id>.json。
+        """
+        out: set[str] = set()
+        if not ship_id:
+            return out
+        try:
+            from app.application import app as app_ctx
+            from services.database_service import get_db
+            db = get_db(getattr(app_ctx.ctx, "wows_type", "") or "")
+            vc = db.get_latest_version_code() or ""
+            if vc:
+                row = db._conn.execute(
+                    "SELECT data_json FROM entity_snapshots "
+                    "WHERE version_code=? AND entity_type='ship' AND entity_id=?",
+                    (vc, ship_id)).fetchone()
+                if row:
+                    d = json.loads(row[0] or "{}")
+                    for v in (d.get("permoflages") or []):
+                        if isinstance(v, str) and v:
+                            out.add(v)
+                    npf = d.get("nativePermoflage")
+                    if isinstance(npf, str) and npf:
+                        out.add(npf)
+        except Exception:  # noqa: BLE001
+            out = set()
+        if out:
+            return out
+        try:
+            from utils.path_utils import get_split_dir
+            f = get_split_dir() / "Ship" / f"{ship_id}.json"
+            if f.exists():
+                d = json.loads(f.read_text(encoding="utf-8"))
+                for v in (d.get("permoflages") or []):
+                    if isinstance(v, str) and v:
+                        out.add(v)
+                npf = d.get("nativePermoflage")
+                if isinstance(npf, str) and npf:
+                    out.add(npf)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     def collect_all_permoflages(self) -> set[str]:
         """全部舰船 permoflages ∪ nativePermoflage 的并集（= 已归属涂装名集合）。
@@ -569,8 +729,5 @@ class CamoService:
         return self._geom_dirs_cache
 
     def entry_by_name(self, name: str, ship_indexes: set[str]) -> CamouflageEntry | None:
-        self._ensure_loaded()
-        for entry in self._db["entries"].get(name, []):
-            if self._ship_group_match(entry, ship_indexes):
-                return entry
-        return None
+        """同 :meth:`resolve_entry`（保留旧名，语义已改为「三级优先 + 真正通用回落」）。"""
+        return self.resolve_entry(name, ship_indexes)

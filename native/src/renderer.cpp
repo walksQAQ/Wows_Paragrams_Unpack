@@ -1225,6 +1225,7 @@ static FmtPitch format_pitch(DXGI_FORMAT fmt)
     case DXGI_FORMAT_BC1_UNORM_SRGB:
     case DXGI_FORMAT_BC4_UNORM:
         fp.block_bytes = 8;
+        fp.block_w = fp.block_h = 4;
         break;
     case DXGI_FORMAT_BC2_UNORM:
     case DXGI_FORMAT_BC2_UNORM_SRGB:
@@ -1234,14 +1235,19 @@ static FmtPitch format_pitch(DXGI_FORMAT fmt)
     case DXGI_FORMAT_BC7_UNORM:
     case DXGI_FORMAT_BC7_UNORM_SRGB:
         fp.block_bytes = 16;
+        fp.block_w = fp.block_h = 4;
         break;
     default:
-        /* 未压缩：按 BGRA8 处理（Python 侧非 BC 贴图统一转 BGRA8/BGRX8） */
+        /* 未压缩：按 BGRA8 处理（Python 侧非 BC 贴图统一转 RGBA8/BGRA8）
+         * ⚠️ 不要用 `fmt >= BC1_UNORM && fmt <= BC7_UNORM_SRGB` 的范围判断：
+         *   DXGI_FORMAT_B8G8R8A8_UNORM(87) / B8G8R8X8_UNORM(88) /
+         *   B8G8R8A8_UNORM_SRGB(91) 都落在这个区间里，会被当成 4×4 块格式，
+         *   只拷 1/16 的数据 ⇒ 贴图大部分保持未初始化（黑），
+         *   实测表现为「整艘船发黑、只有一小块亮斑」。 */
         fp.block_bytes = 4;
+        fp.block_w = 1;
+        fp.block_h = 1;
         break;
-    }
-    if (fmt >= DXGI_FORMAT_BC1_UNORM && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB) {
-        fp.block_w = fp.block_h = 4;
     }
     return fp;
 }

@@ -355,6 +355,17 @@ class HullMesh:
     shape_spans: list = field(default_factory=list)
     #: 顶点格式串（原样，如 ``set3/xyznuvtpcencd``；多格式合并时用 " / " 连接）
     format_name: str = ""
+    #: 该网格材质 ``.mfm`` 的完整 VFS 路径（涂装按 mfm stem 分类/索引）
+    mfm_path: str = ""
+
+    @property
+    def mfm_stem(self) -> str:
+        """材质名（``.mfm`` 去目录与扩展名）；无 mfm 时为空串。"""
+        p = self.mfm_path or ""
+        if not p:
+            return ""
+        name = p.rsplit("/", 1)[-1]
+        return name[:-4] if name.lower().endswith(".mfm") else name
 
 
 @dataclass
@@ -416,6 +427,17 @@ class MountMesh:
     shape_spans: list = field(default_factory=list)
     #: 顶点格式串（原样，如 ``set3/xyznuvtpcencd``；多格式合并时用 " / " 连接）
     format_name: str = ""
+    #: 该网格材质 ``.mfm`` 的完整 VFS 路径（涂装按 mfm stem 分类/索引）
+    mfm_path: str = ""
+
+    @property
+    def mfm_stem(self) -> str:
+        """材质名（``.mfm`` 去目录与扩展名）；无 mfm 时为空串。"""
+        p = self.mfm_path or ""
+        if not p:
+            return ""
+        name = p.rsplit("/", 1)[-1]
+        return name[:-4] if name.lower().endswith(".mfm") else name
 
     def bounds_in_world(self) -> tuple[np.ndarray, np.ndarray]:
         """本地包围盒经 model_matrix 变换后的世界包围盒。"""
@@ -494,6 +516,20 @@ class CollisionModelData:
 
 
 @dataclass
+class CamoTextureOverride:
+    """一个 mfm stem 的涂装覆盖结果：已合成好的贴图（未压缩 DDS 字节）。
+
+    INDEXED 网格用它替换 ``material_textures["artMap"]``（并置 artStrength=1）；
+    PBS 网格用它替换 ``diffuseMap`` / ``texture_dds``。
+    """
+
+    dds: bytes
+    path: str = ""
+    width: int = 0
+    height: int = 0
+
+
+@dataclass
 class ShipGeometry:
     game_key: str
     display_name: str
@@ -508,6 +544,8 @@ class ShipGeometry:
     #: 舰体漫反射贴图（.dds 原始字节）与 VFS 路径（可能为 None，未找到贴图）
     texture_dds: bytes | None = None
     texture_path: str = ""
+    #: 涂装覆盖表缓存 {涂装键: {mfm stem: CamoLayer}}（本几何的原始贴图不变 → 跨切换复用）
+    camo_cache: dict = field(default_factory=dict)
 
     @property
     def bounds_center(self) -> np.ndarray:
@@ -573,6 +611,9 @@ class GeometryService:
         self._texture_bytes_cache: dict = {}
         #: 材质完整信息缓存 {mfm_path: dict}（技术族 + 贴图集 + INDEXED 分块参数）
         self._material_full_cache: dict = {}
+        #: 涂装底色图层缓存 {(贴图路径, w, h): RGBA}（船体 albedo 4096² 解一次 0.3s，
+        #: 换涂装时重复解码占大头 ⇒ 按路径缓存「已裁到 MAX_COMPOSITE_SIZE」的版本）
+        self._camo_stock_cache: dict = {}
         #: 全局渲染集索引 {murmur3(shape.vertices): {shape, material, mfm, damage}}
         #: 整合模型的高模 shape 渲染集可能在别的分段记录里，需全局扫描一次
         self._global_rs_index: dict | None = None
@@ -752,210 +793,267 @@ class GeometryService:
             snap.stats["warnings"] = list(warns)
         return snap
 
-    def apply_camo(self, geom: ShipGeometry, camo, extractor=None) -> int:
-        # ⚠️【临时标记】涂装渲染逻辑尚未正确：camouflage/MSkin/Permoflage/通用永久等几类
-        # 生效方式不同的涂装需**分开处理**，当前统一 artMap/composite 覆盖是错的（配色1 全灰）。
-        # 此函数按涂装类型拆分前，先屏蔽涂装入口（见 geometry_viewer 临时标记），勿继续在
-        # 这条统一路径上调试。拆分点建议：标准 PBS 用 composite 到 diffuse；
-        # INDEXED（视觉 2.0）用 artMap 叠加；二者对 colorScheme 的 zone 掩膜判定需分别验证。
-        """把 camo（CamouflageEntry 或 dict）的贴图按部件分类覆盖到标准(PBS)材质 mesh，返回替换数。
+    # ── 涂装覆盖（贴图层：只换贴图，不重建几何）──────────────
 
-        INDEXED 图集（albedoArray 等）需单独 artMap/tint 覆盖，暂回退不改；仅处理单张 diffuseMap 的标准材质。
-        """
-        if camo is None:
-            return 0
-        texs = getattr(camo, "textures", None)
-        if texs is None and isinstance(camo, dict):
-            texs = camo.get("textures") or {}
-        texs = texs or {}
-        if not texs:
-            return 0
-        from services.camo_service import classify_part_category
-        extractor = extractor or self._get_extractor()
+    def _read_texture_bytes(self, path: str, extractor) -> bytes:
+        """按 VFS 路径读贴图字节（.dd0/.dd1/.dd2/.dds 分级；复用本次加载的字节缓存）。"""
+        if not path:
+            return b""
+        base = path[:-4] if path.lower()[-4:] in (".dds", ".dd0", ".dd1", ".dd2") else path
+        try:
+            return self._load_texture_tier(base, extractor)[1]
+        except Exception:  # noqa: BLE001
+            return b""
+
+    @staticmethod
+    def _camo_key(camo, tiled: bool, ucs: bool, colors) -> str:
+        """涂装覆盖表的缓存键（同名/同配色/同贴图集合 → 同一份结果）。"""
         import numpy as np
-        count = 0
-        meshes = list(geom.hull_meshes) + [m for m in getattr(geom, "mounts", [])]
-        for hm in meshes:
-            is_idx = getattr(hm, "tech_family", "pbs") == "indexed"
-            name = getattr(hm, "material", "") or ""
-            cat = classify_part_category(name)
-            tp = texs.get(cat) or texs.get("hull") or texs.get("tile")
-            if not tp:
-                continue
-            base = tp[:-4] if tp.endswith(".dds") else tp
-            try:
-                vp, td = self._load_texture_tier(base, extractor)
-            except Exception:  # noqa: BLE001
-                continue
-            if not td:
-                continue
-            ucs = self._camo_attr(camo, "use_color_scheme", False)
-            colors = self._camo_attr(camo, "colors", None)
-            tiled = bool(self._camo_attr(camo, "tiled", False))
-            if is_idx:
-                # INDEXED 涂装：zone mask 按颜色方案烘焙 → artMap 叠加。
-                # 覆盖量 = art alpha(图案遮罩) × 材质 art 强度；non-tiled 黑区 α=0 透出底色。
-                art_td = td
-                if ucs and colors:
-                    baked = self._bake_camo_art(td, colors, tiled=tiled)
-                    if baked is not None:
-                        art_td = baked
-                mt = dict(getattr(hm, "material_textures", {}) or {})
-                mt["artMap"] = (vp, art_td)
-                hm.material_textures = mt
-                ip = dict(hm.indexed_params or {})
-                arrays = dict(ip.get("arrays") or {})
-                asa = np.zeros((196, 4), dtype=np.float32)
-                asa[:, 0] = 1.0
-                arrays["artStrengthMatIdArr"] = asa
-                ip["arrays"] = arrays
-                hm.indexed_params = ip
-                hm.has_color = True
-                count += 1
-            else:
-                # 标准（PBS）：烘焙并按颜色方案**叠加到底色**后作为 diffuseMap
-                diff_td = td
-                if ucs and colors:
-                    baked = self._bake_camo_art(td, colors, tiled=tiled)
-                    if baked is not None:
-                        comp = self._composite_camo_over_base(
-                            getattr(hm, "texture_dds", None), baked)
-                        diff_td = comp if comp is not None else baked
-                hm.texture_path, hm.texture_dds = vp, diff_td
-                mt = dict(getattr(hm, "material_textures", {}) or {})
-                mt["diffuseMap"] = (vp, diff_td)
-                hm.material_textures = mt
-                hm.has_color = True
-                count += 1
-        return count
+        name = camo.get("name") if isinstance(camo, dict) else getattr(camo, "name", "")
+        textures = camo.get("textures") if isinstance(camo, dict) else getattr(camo, "textures", {})
+        try:
+            col = tuple(round(float(v), 4) for v in np.asarray(colors).reshape(-1)[:16]) if colors is not None else ()
+        except Exception:  # noqa: BLE001
+            col = ()
+        tex_sig = tuple(sorted((textures or {}).items()))
+        return f"{name}|{int(bool(tiled))}|{int(bool(ucs))}|{col}|{tex_sig}"
 
     @staticmethod
-    def _camo_attr(camo, name: str, default=None):
-        """从 CamouflageEntry 或 dict 取属性。"""
-        if camo is None:
-            return default
-        if isinstance(camo, dict):
-            return camo.get(name, default)
-        return getattr(camo, name, default)
-
-    @staticmethod
-    def _rgba_to_dds_bgra(rgba) -> bytes | None:
-        """RGBA (H,W,4) uint8 → 未压缩 DDS（BGRA 像素，供 _upload_texture 未压缩分支上传）。"""
+    def _dds_size(dds: bytes) -> tuple[int, int]:
+        """从未压缩/压缩 DDS 头取 (height, width)（偏移 12/16，LE u32）。"""
+        if not dds or len(dds) < 20 or dds[:4] != b"DDS ":
+            return (0, 0)
         import struct
-        import numpy as np
-        h, w, _ = rgba.shape
-        bgra = rgba[:, :, [2, 1, 0, 3]].copy()
-        hdr = bytearray(128)
-        hdr[0:4] = b"DDS "
-        struct.pack_into("<I", hdr, 4, 124)        # dwSize
-        struct.pack_into("<I", hdr, 8, 0x1007)     # flags: caps|height|width|pixelformat
-        struct.pack_into("<I", hdr, 12, h)         # height
-        struct.pack_into("<I", hdr, 16, w)         # width
-        struct.pack_into("<I", hdr, 20, w * 4)     # pitch
-        struct.pack_into("<I", hdr, 24, 0)         # depth
-        struct.pack_into("<I", hdr, 28, 1)         # mip count
-        struct.pack_into("<I", hdr, 76, 32)        # pixel format size
-        struct.pack_into("<I", hdr, 80, 0x41)      # DDPF_RGB | DDPF_ALPHAPIXELS
-        struct.pack_into("<I", hdr, 84, 0)         # fourcc = 0（未压缩）
-        struct.pack_into("<I", hdr, 88, 32)        # RGB bit count
-        struct.pack_into("<I", hdr, 92, 0x00ff0000)
-        struct.pack_into("<I", hdr, 96, 0x0000ff00)
-        struct.pack_into("<I", hdr, 100, 0x000000ff)
-        struct.pack_into("<I", hdr, 104, 0xff000000)
-        struct.pack_into("<I", hdr, 108, 0x1000)   # DDSCAPS_TEXTURE
-        return bytes(hdr) + np.ascontiguousarray(bgra).tobytes()
+        h, w = struct.unpack_from("<II", dds, 12)
+        return (int(h), int(w))
 
-    def _bake_camo_art(self, dds_bytes: bytes, colors, tiled: bool = False) -> bytes | None:
-        """把 camo zone mask 按颜色方案 CPU 上色为 RGBA，再包成未压缩 DDS（作为 artMap）。
+    def _camo_stock_rgba(self, dds: bytes, max_size: int):
+        """涂装底色图层 RGBA（按贴图字节对象缓存；裁到 ``max_size`` 内再缓存）。
 
-        对齐 wows-toolkit bake_tiled_camo_png：
-        - zone 由**主色通道**判定：红→color1、绿→color2、蓝→color3、黑→color0。
-        - 颜色为线性 [0,1]，写回前转 sRGB（linear→sRGB）。
-        - black_passthrough = !tiled：非 tiled（整船涂装）黑区 α=0（透出底涂），
-          tiled（重复图案）黑区 α=255（作为真实图案色）。
-        - 若纹理由真实烘焙贴图而非 zone mask 组成（zone 像素占比 < 0.90），返回 None，
-          由调用方回退未上色的原始贴图。
+        ⚠️ 缓存键必须是**贴图字节本身**（含尺寸），不能用 ``mesh.texture_path``：
+        INDEXED 网格的 ``texture_path`` 是共享 albedoArray（`CIT000_1k_ship_tiles_a.dds`），
+        而真正作为底色的 artMap 每条船不同 ⇒ 按路径缓存会串用别的船的舰船艺术层。
         """
-        import numpy as np
-        try:
-            from services.export_service import dds_to_rgba
-        except Exception:  # noqa: BLE001
-            return None
-        try:
-            rgba = dds_to_rgba(dds_bytes)
-        except Exception:  # noqa: BLE001
-            return None
+        from services.export_service import dds_to_rgba
+
+        h, w = self._dds_size(dds)
+        if h and w:
+            h, w = min(h, max_size), min(w, max_size)
+        key = (id(dds), len(dds), h, w)
+        hit = self._camo_stock_cache.get(key)
+        if hit is not None:
+            return hit
+        rgba = dds_to_rgba(dds)
         if rgba is None:
             return None
-        h, w, _ = rgba.shape
-        r = rgba[..., 0].astype(np.int32)
-        g = rgba[..., 1].astype(np.int32)
-        b = rgba[..., 2].astype(np.int32)
-        red_zone = (r > g) & (r > b) & (r > 30)
-        green_zone = (g > r) & (g > b) & (g > 30)
-        blue_zone = (b > r) & (b > g) & (b > 30)
-        near_black = (r <= 30) & (g <= 30) & (b <= 30)
-        black_zone = ~(red_zone | green_zone | blue_zone)
-        # zone_mask_fraction：主色通道或近黑的像素占比，过低则视为真实烘焙贴图 → 回退
-        frac = (red_zone | green_zone | blue_zone | near_black).sum() / float(h * w)
-        if frac < 0.90:
-            return None
-        c = np.asarray(colors, dtype=np.float64).reshape(4, 4)
-        if c.max() > 1.001:
-            c = c / 255.0
+        if h and w and (rgba.shape[0] != h or rgba.shape[1] != w):
+            from services.camo_composite import _resize
+            rgba = _resize(rgba, h, w)
+        self._camo_stock_cache[key] = rgba
+        # 缓存按字节数限制（4096² 原图 64MB，这里只缓存 ≤1024² 的 4MB 版本）：
+        # 换另一个涂装时船体 albedo 不必重新解码（70 个 mfm ≈ 1s 解码 + 1s 缩放）
+        budget = 96 * 1024 * 1024
+        while len(self._camo_stock_cache) > 1:
+            total = sum(v.nbytes for v in self._camo_stock_cache.values())
+            if total <= budget:
+                break
+            self._camo_stock_cache.pop(next(iter(self._camo_stock_cache)))
+        return rgba
 
-        def _lin2srgb(x):
-            x = np.clip(x, 0.0, 1.0)
-            return (np.where(x <= 0.0031308, x * 12.92,
-                             1.055 * np.power(x, 1.0 / 2.4) - 0.055) * 255.0).astype(np.uint8)
+    def build_camo_overrides(self, geom: ShipGeometry, camo, extractor=None) -> dict:
+        """把涂装展开为 ``{mfm stem: CamoTextureOverride}`` 覆盖表（贴图层涂装）。
 
-        srgb = [_lin2srgb(c[i][:3]) for i in range(4)]
-        black_alpha = 0 if not tiled else 255
-        out = np.zeros((h, w, 4), np.uint8)
-        for i, mask in enumerate((black_zone, red_zone, green_zone, blue_zone)):
-            if not mask.any():
-                continue
-            col = srgb[i]
-            out[..., 0][mask] = col[0]
-            out[..., 1][mask] = col[1]
-            out[..., 2][mask] = col[2]
-        out[..., 3] = 255
-        if not tiled:
-            out[..., 3][black_zone] = 0
-        return self._rgba_to_dds_bgra(out)
+        - 逐 mesh 取 ``mfm_stem`` → 部件分类 → ``resolve_part_texture``：玻璃 / 网格 /
+          手绘涂装未列出的部件跳过（保持原样）；
+        - **PBS / other**：底色 = 该 mesh 的 diffuseMap，合成结果作为新 diffuseMap；
+        - **INDEXED**：底色 = 该 mesh 的 artMap（舰船艺术层），合成结果作为新 artMap，
+          α = max(涂装覆盖度, 原 art α)，并把该 mesh 的 artStrength 置 1；
+        - 结果按 ``geom.camo_cache`` 缓存：同一艘船来回切换不再重算（跨船复用贴图解码）。
 
-    def _composite_camo_over_base(self, base_dds, camo_baked) -> bytes | None:
-        """把烘焙后的 camo RGBA（alpha = 覆盖遮罩）叠加到底色 diffuse 上，返回未压缩 DDS。
-
-        对齐 wows-toolkit 导出流程：zone mask 黑区（= 未涂装，α=0）透出底色，
-        涂装区（α=255）用 camo 颜色。两者 UV 均为 0..1，分辨率不同则重采样到底色尺寸。
+        返回的 dict 交给 :meth:`apply_camo_overrides`（几何保持原始状态）。
         """
         import numpy as np
-        if not base_dds:
-            return None
-        try:
-            from services.export_service import dds_to_rgba
-            base = dds_to_rgba(base_dds)
-            camo = dds_to_rgba(camo_baked)
-        except Exception:  # noqa: BLE001
-            return None
-        if base is None or camo is None:
-            return None
-        if camo.shape[:2] != base.shape[:2]:
-            try:
-                from PIL import Image
-                ci = Image.fromarray(camo)
-                ci = ci.resize((base.shape[1], base.shape[0]), Image.BILINEAR)
-                camo = np.asarray(ci, dtype=np.uint8)
-            except Exception:  # noqa: BLE001
-                return None
-        a = camo[..., 3:4].astype(np.float32) / 255.0
-        comp = (base[..., :3].astype(np.float32) * (1.0 - a)
-                + camo[..., :3].astype(np.float32) * a)
-        out = np.zeros_like(base)
-        out[..., :3] = np.clip(comp, 0, 255).astype(np.uint8)
-        out[..., 3] = 255
-        return self._rgba_to_dds_bgra(out)
+
+        from services.camo_composite import (MAX_COMPOSITE_SIZE, RECOLOR_MAX_SIZE, compose,
+                                             to_rgba_dds)
+        from services.camo_service import CamouflageEntry, UvTransform
+        from services.camo_textures import decode_scheme, shared_decoder
+
+        if camo is None:
+            return {}
+        get = (lambda n, d=None: camo.get(n, d)) if isinstance(camo, dict) else (
+            lambda n, d=None: getattr(camo, n, d))
+        textures = get("textures") or {}
+        if not textures:
+            return {}
+        tiled = bool(get("tiled", False))
+        ucs = bool(get("use_color_scheme", False))
+        colors = get("colors", None)
+        raw_uv = get("uv_transforms") or {}
+        uv_map: dict[str, UvTransform] = {}
+        for k, v in raw_uv.items():
+            if isinstance(v, UvTransform):
+                uv_map[k] = v
+            elif isinstance(v, dict):
+                uv_map[k] = UvTransform(tuple(v.get("scale") or (1.0, 1.0)),
+                                        tuple(v.get("offset") or (0.0, 0.0)))
+        if isinstance(camo, dict):
+            entry = CamouflageEntry(
+                name=str(get("name") or ""), tiled=tiled, use_color_scheme=ucs,
+                textures=textures, color_scheme=get("color_scheme"),
+                colors=colors, uv_transforms=uv_map)
+        else:
+            entry = camo
+
+        key = self._camo_key(camo, tiled, ucs, colors)
+        cache = getattr(geom, "camo_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            geom.camo_cache = cache
+        if key in cache:
+            return cache[key]
+
+        extractor = extractor or self._get_extractor()
+        meshes = list(geom.hull_meshes) + list(getattr(geom, "mounts", []) or [])
+        by_stem: dict[str, list] = {}
+        for m in meshes:
+            stem = getattr(m, "mfm_stem", "")
+            if stem:
+                by_stem.setdefault(stem, []).append(m)
+        if not by_stem:
+            cache[key] = {}
+            return cache[key]
+
+        def _loader(path: str) -> bytes:
+            return self._read_texture_bytes(path, extractor)
+
+        decoded = decode_scheme(entry, by_stem.keys(), _loader, decoder=shared_decoder())
+        overrides: dict[str, CamoTextureOverride] = {}
+        # 同源贴图 + 同底色 + 同 UV 的部件产出完全相同的图 ⇒ 只算一次（船体几十个
+        # mfm 往往共用一张涂装贴图，不共享会白算几十份 1024² 合成）
+        intern: dict[tuple, CamoTextureOverride] = {}
+        for stem, part in decoded.items():
+            ms = by_stem.get(stem) or []
+            if not ms:
+                continue
+            # 只提供法线的叠加层（has_color=False，如贴花/法线 overlay）不能当实体涂装层刷
+            m0 = next((m for m in ms if getattr(m, "has_color", True)), None)
+            if m0 is None:
+                continue
+            indexed = (getattr(m0, "tech_family", "pbs") or "pbs") == "indexed"
+            stock_dds = None
+            if indexed:
+                art = (getattr(m0, "material_textures", None) or {}).get("artMap")
+                if art and art[1] and not _is_magenta_placeholder(art[1]):
+                    stock_dds = art[1]
+            else:
+                stock_dds = getattr(m0, "texture_dds", None)
+            uv = uv_map.get(part.category) or uv_map.get("tile")
+            uv_key = (uv.scale, uv.offset) if uv is not None else ((1.0, 1.0), (0.0, 0.0))
+            # 只有「直通 / 重着色」分支才需要底色：不透明替换用不到 ⇒ 不必解 4096² 船体 albedo
+            transparent = bool((part.layer.rgba[..., 3] < 250).any())
+            # ⚠️ INDEXED 的底色是 artMap（整张舰体涂装层），不是「平坦船体 + 高频舷号」：
+            # 走重着色分支会把整张 art 层按「细节」透出 ⇒ artStrength=1 时整船变成 art 的
+            # 暗色剪影（实测：黑船 + 一块亮斑）。INDEXED 只允许直通/不透明替换。
+            recolor = bool(tiled and ucs and not indexed)
+            need_stock = stock_dds is not None and (transparent or recolor)
+            # 重着色分支：船体/甲板室（舷号、甲板图案所在）保留 1024²，其余部件 512²
+            # 足够（合成要跑模糊+混合，按 1024² 做整船会慢一倍以上）
+            if need_stock and not transparent:
+                cap = MAX_COMPOSITE_SIZE if part.category in ("tile", "deckhouse") \
+                    else RECOLOR_MAX_SIZE
+            else:
+                cap = MAX_COMPOSITE_SIZE
+            ikey = (part.layer.source, uv_key, indexed,
+                    id(stock_dds) if need_stock else 0, cap)
+            layer = intern.get(ikey)
+            if layer is None:
+                stock_rgba = None
+                if need_stock:
+                    try:
+                        stock_rgba = self._camo_stock_rgba(stock_dds, cap)
+                    except Exception:  # noqa: BLE001
+                        stock_rgba = None
+                rgb, coverage = compose(part.layer.rgba, stock_rgba, uv=uv,
+                                        tiled=tiled, use_color_scheme=ucs and not indexed,
+                                        max_size=cap)
+                if indexed:
+                    alpha = np.maximum(coverage, stock_rgba[..., 3]) \
+                        if stock_rgba is not None and stock_rgba.shape[:2] == coverage.shape \
+                        else coverage
+                else:
+                    alpha = np.full(coverage.shape, 255, np.uint8)
+                layer = CamoTextureOverride(
+                    dds=to_rgba_dds(rgb, alpha), path=part.layer.source,
+                    width=int(rgb.shape[1]), height=int(rgb.shape[0]))
+                intern[ikey] = layer
+            overrides[stem] = layer
+        cache[key] = overrides
+        # 覆盖表按涂装缓存（1024² 未压缩 ≈ 4MB/张），只留最近几套
+        while len(cache) > 3:
+            cache.pop(next(iter(cache)))
+        return overrides
+
+    def apply_camo_overrides(self, geom: ShipGeometry, overrides: dict) -> ShipGeometry:
+        """返回**带涂装覆盖的几何副本**；原始几何不变 ⇒ 切回「无涂装」丢掉副本即可。"""
+        if not geom or not overrides:
+            return geom
+        import copy
+
+        out = copy.copy(geom)
+        out.hull_meshes = [self._mesh_with_override(m, overrides) for m in geom.hull_meshes]
+        out.mounts = [self._mesh_with_override(m, overrides)
+                      for m in (getattr(geom, "mounts", None) or [])]
+        out.camo_cache = getattr(geom, "camo_cache", {}) or {}
+        return out
+
+    @staticmethod
+    def _mesh_with_override(mesh, overrides: dict):
+        """把一条覆盖写进网格副本（INDEXED → artMap；PBS → diffuseMap）。"""
+        from dataclasses import replace
+
+        import numpy as np
+
+        ov: CamoTextureOverride | None = overrides.get(getattr(mesh, "mfm_stem", ""))
+        if ov is None:
+            return mesh
+        mtexs = dict(getattr(mesh, "material_textures", None) or {})
+        if (getattr(mesh, "tech_family", "pbs") or "pbs") == "indexed":
+            mtexs["artMap"] = (ov.path, ov.dds)
+            params = dict(getattr(mesh, "indexed_params", None) or {})
+            arrays = dict(params.get("arrays") or {})
+            existing = arrays.get("artStrengthMatIdArr")
+            asa = (np.array(existing, dtype=np.float32, copy=True)
+                   if existing is not None else np.zeros((196, 4), np.float32))
+            if asa.ndim == 2 and asa.shape[1] >= 1:
+                asa[:, 0] = 1.0
+            arrays["artStrengthMatIdArr"] = asa
+            params["arrays"] = arrays
+            return replace(mesh, material_textures=mtexs, indexed_params=params,
+                           has_color=True)
+        replaced = False
+        for k in ("diffuseMap", "g_diffuseMap", "g_albedoMap"):
+            if k in mtexs:
+                mtexs[k] = (ov.path, ov.dds)
+                replaced = True
+        if not replaced:
+            mtexs["diffuseMap"] = (ov.path, ov.dds)
+        return replace(mesh, texture_dds=ov.dds, texture_path=ov.path,
+                       material_textures=mtexs, has_color=True)
+
+    def apply_camo(self, geom: ShipGeometry, camo, extractor=None) -> int:
+        """（兼容旧调用）把涂装覆盖**就地**写进 geom 的网格，返回覆盖的材质数。
+
+        ⚠️ 就地覆盖会丢失原始贴图；新代码请用 :meth:`build_camo_overrides` +
+        :meth:`apply_camo_overrides`（返回副本），切换涂装不必重新解析几何。
+        """
+        overrides = self.build_camo_overrides(geom, camo, extractor)
+        if not overrides:
+            return 0
+        patched = self.apply_camo_overrides(geom, overrides)
+        geom.hull_meshes = patched.hull_meshes
+        geom.mounts = patched.mounts
+        return len(overrides)
 
     def _load_ship_impl(self, ship: ShipInfo, progress_cb=None,
                         cancel_event: threading.Event | None = None,
@@ -1121,6 +1219,7 @@ class GeometryService:
                                                   instance_matrices=inst)
                             if real is not None:
                                 hm.material = real
+                                hm.mfm_path = g.get('mfm') or ''
                             hm.is_wire = bool(g.get('wire'))
                             hm.is_crack = bool(g.get('crack'))
                             if real is not None:
@@ -1280,6 +1379,7 @@ class GeometryService:
                                    for m in mats],
                 texture_dds=hm.texture_dds, texture_path=hm.texture_path,
                 model_folder=folder, vertex_count=hm.vertex_count,
+                mfm_path=hm.mfm_path,
                 is_wire=hm.is_wire, is_crack=hm.is_crack,
                 tech_family=hm.tech_family,
                 material_textures=hm.material_textures or {},
@@ -1354,6 +1454,7 @@ class GeometryService:
                 model_matrix=None,
                 texture_dds=rep.texture_dds, texture_path=rep.texture_path,
                 model_folder=rep.model_folder, vertex_count=rep.vertex_count,
+                mfm_path=rep.mfm_path,
                 is_wire=rep.is_wire, is_crack=rep.is_crack,
                 tech_family=rep.tech_family,
                 material_textures=rep.material_textures or {},
@@ -2495,6 +2596,7 @@ class GeometryService:
                     model_matrix=(armor_mtx if hm.skinned_applied else mtx),
                     texture_dds=hm.texture_dds, texture_path=hm.texture_path,
                     model_folder=sub_folder, vertex_count=hm.vertex_count,
+                    mfm_path=hm.mfm_path,
                     is_wire=hm.is_wire,
                     is_crack=hm.is_crack,
                     has_color=hm.has_color,
@@ -2766,6 +2868,7 @@ class GeometryService:
                                               node_names=g.get('node_names', []),
                                               instance_matrices=g.get('instance_matrices') or [])
                         hm.material = mat
+                        hm.mfm_path = mfm
                         hm.is_wire = bool(g.get('wire'))
                         hm.is_crack = bool(g.get('crack'))
                         hm.skinned_applied = bool(g.get('skinned_applied'))
@@ -4096,6 +4199,7 @@ class GeometryService:
         self._stem_mount_cache.clear()
         self._visual_rs_cache.clear()
         self._mfm_diffuse_cache.clear()
+        self._camo_stock_cache.clear()
 
     def release_load_caches(self) -> None:
         """释放本次加载产生的重内存缓存（3D 查看器关闭时的兜底清理）。
