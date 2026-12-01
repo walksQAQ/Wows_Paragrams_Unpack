@@ -421,6 +421,7 @@
     <file>resources/pictures/lesta/ragemode/rageMode_close_combat_boost_preview_0.png</file>
     <file>resources/pictures/lesta/ragemode/rageMode_consumable_vampiredamage_increase_preview_0.png</file>
     <file>resources/pictures/lesta/ragemode/rageMode_consumables_reload_boost_preview_0.png</file>
+    <file>resources/pictures/lesta/ragemode/rageMode_frag_atba_preview_0.png</file>
     <file>resources/pictures/lesta/ragemode/rageMode_heavy_shots_preview_0.png</file>
     <file>resources/pictures/lesta/ragemode/rageMode_main_gun_accuracy_preview_0.png</file>
     <file>resources/pictures/lesta/ragemode/rageMode_main_gun_dist_accuracy_preview_0.png</file>
@@ -1237,6 +1238,8 @@
     <file>resources/pictures/wargaming/skills/trigger_spreading.png</file>
     <file>resources/pictures/wargaming/talents/PAW102_1_2.png</file>
     <file>resources/pictures/wargaming/talents/PAW102_2_8.png</file>
+    <file>resources/pictures/wargaming/talents/PAW475_1_2.png</file>
+    <file>resources/pictures/wargaming/talents/PAW475_2_8.png</file>
     <file>resources/pictures/wargaming/talents/PBW100_1_2.png</file>
     <file>resources/pictures/wargaming/talents/PBW100_2_8_15.png</file>
     <file>resources/pictures/wargaming/talents/PBW100_3_0_21.png</file>
